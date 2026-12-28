@@ -6,6 +6,18 @@ import java.util.*;
 public final class Geometry {
     public record Point(double x, double z) {}
     public record Edge(double x1, double z1, double x2, double z2) {}
+    /** Raster contours are axis-aligned; clip without creating artificial crop borders. */
+    public static Edge clip(Edge e,double minX,double minZ,double maxX,double maxZ) {
+        if(e.x1==e.x2) {
+            if(e.x1<minX||e.x1>maxX)return null;
+            double a=Math.max(minZ,Math.min(e.z1,e.z2)),b=Math.min(maxZ,Math.max(e.z1,e.z2));
+            return b>a?new Edge(e.x1,a,e.x1,b):null;
+        }
+        if(e.z1!=e.z2)throw new IllegalArgumentException("Raster edge must be axis aligned");
+        if(e.z1<minZ||e.z1>maxZ)return null;
+        double a=Math.max(minX,Math.min(e.x1,e.x2)),b=Math.min(maxX,Math.max(e.x1,e.x2));
+        return b>a?new Edge(a,e.z1,b,e.z1):null;
+    }
     public static double segmentDistance(double x, double z, double ax, double az, double bx, double bz) {
         double dx=bx-ax, dz=bz-az, l=dx*dx+dz*dz;
         double t=l==0 ? 0 : Math.max(0, Math.min(1, ((x-ax)*dx+(z-az)*dz)/l));

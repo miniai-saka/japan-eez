@@ -22,7 +22,10 @@ public final class JapanEez implements ModInitializer {
     public static final Logger LOG=LoggerFactory.getLogger(ID);
     public static Config config=new Config();
     public static long revision;
-    public static final Identifier SNAPSHOT=id("snapshot");
+    public static long surveyRevision;
+    public static final Identifier SNAPSHOT=id("snapshot_v2");
+    public static final Identifier PREFERENCES=id("viewer_preferences_v1");
+    public static final int ALL_LAYERS=(1<<Layer.values().length)-1;
     public static final Map<UUID,String> activeRegions=new HashMap<>();
     public static final Map<UUID,BlockPos> selectedMarkers=new HashMap<>();
     public static final Map<String,SurveyMarkerBlock> MARKERS=new LinkedHashMap<>();
@@ -36,6 +39,12 @@ public final class JapanEez implements ModInitializer {
         public SeaGrid grid;
         public String notification="",status="海岸線を調査中…";
         public long regionRevision=-1;
+        public boolean onLand,wasHolding,hasBiome;
+        public int layerMask=ALL_LAYERS;
+        private SeaGrid cachedGrid;
+        private long cachedConfig=-1,cachedState=-1;
+        private int cachedX=Integer.MIN_VALUE,cachedZ,cachedLayers;
+        private List<Span> cachedSpans=List.of(),sentSpans;
     }
     public record Span(Layer layer,double x1,double z1,double x2,double z2,double low,double high,boolean box) {}
     @Override public void onInitialize() {
@@ -51,29 +60,57 @@ public final class JapanEez implements ModInitializer {
         Commands.register();
         ServerTickEvents.END_SERVER_TICK.register(JapanEez::tick);
         ServerPlayConnectionEvents.DISCONNECT.register((handler,server)->{ UUID id=handler.player.getUuid();sessions.remove(id);activeRegions.remove(id);selectedMarkers.remove(id); });
-        ServerLifecycleEvents.SERVER_STOPPED.register(server->{sessions.clear();surveys.clear();activeRegions.clear();selectedMarkers.clear();});
-        LOG.info("Japan Boundaries 1.0.0 initialized (Fabric 1.20.1)");
+        ServerLifecycleEvents.SERVER_STOPPED.register(server->{sessions.clear();surveys.values().forEach(SeaSurvey::close);surveys.clear();activeRegions.clear();selectedMarkers.clear();});
+        ServerPlayNetworking.registerGlobalReceiver(PREFERENCES,(server,player,handler,buf,sender)->{
+            if(buf.readableBytes()!=4)return;int mask=buf.readInt()&ALL_LAYERS;
+            server.execute(()->session(player).layerMask=mask);
+        });
+        LOG.info("Japan Boundaries 1.0.1 initialized (Fabric 1.20.1)");
     }
     public static boolean holding(ServerPlayerEntity p) { return p.getMainHandStack().isOf(TOOL)||p.getOffHandStack().isOf(TOOL); }
-    public static void invalidate() { revision++;surveys.values().forEach(SeaSurvey::clear); }
+    public static void invalidate() { revision++;surveyRevision++;surveys.values().forEach(SeaSurvey::clear); }
+    public static void configure(Config next) {
+        Config old=config;config=next;revision++;
+        boolean biomes=!old.extraDeepBiomes.equals(next.extraDeepBiomes)||!old.extraShallowBiomes.equals(next.extraShallowBiomes);
+        if(biomes||old.surveyStep!=next.surveyStep||old.renderRadius!=next.renderRadius
+            ||old.territorialDistance!=next.territorialDistance||old.eezDistance!=next.eezDistance
+            ||old.extendedDistance!=next.extendedDistance||old.extendedShelf!=next.extendedShelf){surveyRevision++;surveys.values().forEach(SeaSurvey::discardJobs);}
+        if(biomes)surveys.values().forEach(SeaSurvey::clear);
+    }
     public static Session session(ServerPlayerEntity p) { return sessions.computeIfAbsent(p.getUuid(),id->new Session()); }
     private static void tick(MinecraftServer server) {
         List<ServerPlayerEntity> players=server.getPlayerManager().getPlayerList(); if(players.isEmpty())return;
         int budget=config.samplesPerTick;
+        long deadline=System.nanoTime()+config.surveyBudgetMicros*1000L;
         // Rotate the first player so one large survey cannot starve other clients.
         for(int a=0;a<players.size();a++) {
             ServerPlayerEntity p=players.get((a+server.getTicks())%players.size());
-            if(!holding(p)&&!config.notifications) continue;
+            boolean held=holding(p);
+            if(!held&&!config.notifications) { Session idle=sessions.get(p.getUuid());if(idle!=null){idle.job=null;idle.grid=null;idle.wasHolding=false;}continue; }
             Session s=session(p); ServerWorld w=p.getServerWorld();
-            if(s.world!=w) { if(s.world!=null){activeRegions.remove(p.getUuid());selectedMarkers.remove(p.getUuid());} s.world=w;s.job=null;s.grid=null;s.notification=""; }
-            if(s.job==null || s.job.revision!=revision || (s.job.result!=null && (Math.abs(p.getX()-s.job.cx)>32 || Math.abs(p.getZ()-s.job.cz)>32))) {
-                if(s.job!=null && (s.job.revision!=revision || Math.abs(p.getX()-s.job.cx)>config.renderRadius || Math.abs(p.getZ()-s.job.cz)>config.renderRadius))s.grid=null;
-                SeaSurvey survey=surveys.computeIfAbsent(w,key->new SeaSurvey());s.job=survey.new Job(p.getBlockX(),p.getBlockZ());
-            }
-            if(s.job.result==null && budget>0) { int slice=Math.min(budget,Math.max(128,config.samplesPerTick/players.size()));s.job.advance(w,slice);budget-=slice; }
-            if(s.job.result!=null) s.grid=s.job.result;
-            if(server.getTicks()%10==0) updateStatus(p,s);
-            if(holding(p) && server.getTicks()%config.updateTicks==0 && ServerPlayNetworking.canSend(p,SNAPSHOT)) send(p,s);
+            if(s.world!=w) { if(s.world!=null){activeRegions.remove(p.getUuid());selectedMarkers.remove(p.getUuid());} s.world=w;s.job=null;s.grid=null;s.notification="";s.sentSpans=null;s.cachedConfig=-1;s.wasHolding=false;s.hasBiome=false; }
+            boolean statusTick=server.getTicks()%10==0||held!=s.wasHolding||!s.hasBiome;
+            int marineMask=ALL_LAYERS&~((1<<Layer.MARKERS.ordinal())|(1<<Layer.TERRITORY.ordinal()));
+            boolean marineDisplay=held&&(s.layerMask&marineMask)!=0;
+            SeaSurvey survey=surveys.computeIfAbsent(w,key->new SeaSurvey());
+            if(statusTick && (!marineDisplay||!s.hasBiome)) {s.onLand=survey.sample(w,p.getBlockX(),p.getBlockZ())==0;s.hasBiome=true;}
+            boolean needSurvey=marineDisplay||(config.notifications&&!s.onLand);
+            SeaGrid previous=s.grid;
+            if(needSurvey) {
+                int radius=marineDisplay?config.renderRadius:0;
+                if(s.job==null||!s.job.covers(p.getX(),p.getZ(),radius)) {
+                    if(s.job!=null&&(s.job.revision!=surveyRevision||Math.abs(p.getX()-s.job.cx)>128||Math.abs(p.getZ()-s.job.cz)>128))s.grid=null;
+                    s.job=survey.request(p.getBlockX(),p.getBlockZ(),radius);
+                }
+                if(s.job.result==null && budget>0) {
+                    int slice=Math.min(budget,Math.max(128,config.samplesPerTick/players.size()));
+                    s.job.advance(w,slice,deadline);budget-=s.job.lastSamples;
+                }
+                if(s.job.result!=null)s.grid=s.job.result;
+            } else { s.job=null;s.grid=null; }
+            if(statusTick||s.grid!=previous)updateStatus(p,s);
+            if(held && (server.getTicks()%config.updateTicks==0||!s.wasHolding) && ServerPlayNetworking.canSend(p,SNAPSHOT))send(p,s);
+            s.wasHolding=held;
         }
     }
     public static void updateStatus(ServerPlayerEntity p,Session s) {
@@ -96,7 +133,7 @@ public final class JapanEez implements ModInitializer {
                 else if(y>=config.undergroundBottomY && y<=sea+2 && config.extendedShelf && s.grid.biome[i]==1 && s.grid.connectedShelf[i] && dist>config.eezDistance && dist<=config.extendedDistance) {kind="shelf";message=config.shelfMessage;}
                 s.status=Double.isFinite(dist)?String.format(java.util.Locale.ROOT,"海岸 %.1fブロック / %s / %s",dist,s.grid.biome[i]==2?"深い海":"通常の海",message.replace("{owner}",owner)):"周辺に海岸線なし / 境界外";
             } else s.status=region==null?"陸地 / 海域外":message.replace("{owner}",owner);
-        } else s.status="海岸線を調査中… "+(s.job==null?0:s.job.progress())+"%";
+        } else s.status=s.onLand?"陸地 / 海域外":"海岸線を調査中… "+(s.job==null?0:s.job.progress())+"%";
         if(region!=null) s.status=message.replace("{owner}",owner);
         String key=kind+":"+owner;
         if(!key.equals(s.notification)) {
@@ -109,39 +146,51 @@ public final class JapanEez implements ModInitializer {
         }
     }
     public static List<Span> spans(ServerPlayerEntity p,Session s) {
-        Config c=config;List<Span> spans=new ArrayList<>();BoundaryState state=BoundaryState.get(p.getServerWorld());
+        Config c=config;BoundaryState state=BoundaryState.get(p.getServerWorld());
+        int cellX=Math.floorDiv(p.getBlockX(),32),cellZ=Math.floorDiv(p.getBlockZ(),32);
+        if(s.cachedGrid==s.grid&&s.cachedConfig==revision&&s.cachedState==state.revision&&s.cachedX==cellX&&s.cachedZ==cellZ&&s.cachedLayers==s.layerMask)return s.cachedSpans;
+        List<Span> spans=new ArrayList<>();
         int radius=c.renderRadius+32;double sea=p.getWorld().getSeaLevel()+.03;
-        for(BoundaryState.Marker m:state.markers.values()) if(Math.abs(m.pos().getX()-p.getX())<=radius && Math.abs(m.pos().getZ()-p.getZ())<=radius) {
+        if((s.layerMask&(1<<Layer.MARKERS.ordinal()))!=0)for(BoundaryState.Marker m:state.markers.values()) if(Math.abs(m.pos().getX()-p.getX())<=radius && Math.abs(m.pos().getZ()-p.getZ())<=radius) {
             spans.add(new Span(Layer.MARKERS,m.pos().getX()+.35,m.pos().getZ()+.35,m.pos().getX()+.65,m.pos().getZ()+.65,c.undergroundBottomY,c.displayTopY,true));
             if(spans.size()>=1024)break;
         }
-        for(BoundaryState.Region r:state.regions.values()) for(int i=0;i<r.vertices.size()-(r.closed?0:1);i++) {
+        regions: for(BoundaryState.Region r:state.regions.values()) for(int i=0;i<r.vertices.size()-(r.closed?0:1);i++) {
             BlockPos a=r.vertices.get(i),b=r.vertices.get((i+1)%r.vertices.size());
             if(Geometry.segmentDistance(p.getX(),p.getZ(),a.getX()+.5,a.getZ()+.5,b.getX()+.5,b.getZ()+.5)>radius)continue;
-            spans.add(new Span(Layer.TERRITORY,a.getX()+.5,a.getZ()+.5,b.getX()+.5,b.getZ()+.5,r.minY,Math.min(r.maxY,c.displayTopY),false));
-            if(r.baseline) spans.add(new Span(Layer.BASELINE,a.getX()+.5,a.getZ()+.5,b.getX()+.5,b.getZ()+.5,Math.min(a.getY(),b.getY())+.2,Math.max(a.getY(),b.getY())+.2,false));
-            if(c.airspace && r.closed) spans.add(new Span(Layer.AIRSPACE,a.getX()+.5,a.getZ()+.5,b.getX()+.5,b.getZ()+.5,sea,c.airspaceTopY,false));
-            if(spans.size()>=2048)break;
+            if((s.layerMask&(1<<Layer.TERRITORY.ordinal()))!=0)spans.add(new Span(Layer.TERRITORY,a.getX()+.5,a.getZ()+.5,b.getX()+.5,b.getZ()+.5,r.minY,Math.min(r.maxY,c.displayTopY),false));
+            if(r.baseline && (s.layerMask&(1<<Layer.BASELINE.ordinal()))!=0)spans.add(new Span(Layer.BASELINE,a.getX()+.5,a.getZ()+.5,b.getX()+.5,b.getZ()+.5,Math.min(a.getY(),b.getY())+.2,Math.max(a.getY(),b.getY())+.2,false));
+            if(c.airspace && r.closed && (s.layerMask&(1<<Layer.AIRSPACE.ordinal()))!=0)spans.add(new Span(Layer.AIRSPACE,a.getX()+.5,a.getZ()+.5,b.getX()+.5,b.getZ()+.5,sea,c.airspaceTopY,false));
+            if(spans.size()>=2048)break regions;
         }
         if(s.grid!=null) {
-            SeaGrid g=s.grid;int min=Math.max(1,(g.n-1)/2-(c.renderRadius+16+g.step-1)/g.step+4),max=g.n-min-1;
+            SeaGrid g=s.grid;
             for(Layer layer:List.of(Layer.BASELINE,Layer.TERRITORIAL,Layer.EEZ,Layer.SHELF,Layer.AIRSPACE)) {
+                if(spans.size()>=8192)break;
+                if((s.layerMask&(1<<layer.ordinal()))==0)continue;
                 if(layer==Layer.AIRSPACE && !c.airspace) continue;
                 double lo=layer==Layer.BASELINE?sea:layer==Layer.AIRSPACE?sea:c.undergroundBottomY;
                 double hi=layer==Layer.BASELINE?sea:layer==Layer.AIRSPACE?c.airspaceTopY:Math.min(c.displayTopY,sea);
-                for(Geometry.Edge e:Geometry.outline(g.mask(layer,c),g.n,g.x0,g.z0,g.step,min,max)) {
-                    spans.add(new Span(layer,e.x1(),e.z1(),e.x2(),e.z2(),lo,hi,false));if(spans.size()>=8192)return spans;
+                for(Geometry.Edge raw:g.contours.getOrDefault(layer,List.of())) {
+                    double cx=cellX*32+16,cz=cellZ*32+16;
+                    Geometry.Edge e=Geometry.clip(raw,cx-c.renderRadius,cz-c.renderRadius,cx+c.renderRadius,cz+c.renderRadius);
+                    if(e==null)continue;
+                    spans.add(new Span(layer,e.x1(),e.z1(),e.x2(),e.z2(),lo,hi,false));if(spans.size()>=8192)break;
                 }
             }
-        } return spans;
+        }
+        spans.removeIf(t->(s.layerMask&(1<<t.layer.ordinal()))==0);
+        s.cachedGrid=s.grid;s.cachedConfig=revision;s.cachedState=state.revision;s.cachedX=cellX;s.cachedZ=cellZ;s.cachedLayers=s.layerMask;
+        return s.cachedSpans=List.copyOf(spans);
     }
     public static void send(ServerPlayerEntity p,Session s) {
         PacketByteBuf b=PacketByteBufs.create();b.writeString(p.getWorld().getRegistryKey().getValue().toString());
-        b.writeString(s.status,1024);b.writeInt(s.job==null?0:s.job.progress());b.writeInt(config.undergroundBottomY);b.writeInt(config.displayTopY);b.writeInt(config.airspaceTopY);b.writeBoolean(config.showThroughBlocks);
+        b.writeString(s.status,1024);b.writeInt(s.job==null?100:s.job.progress());b.writeInt(config.undergroundBottomY);b.writeInt(config.displayTopY);b.writeInt(config.airspaceTopY);b.writeBoolean(config.showThroughBlocks);
         b.writeInt(config.territorialDistance);b.writeInt(config.eezDistance);b.writeInt(config.extendedDistance);b.writeBoolean(config.extendedShelf);
         for(Layer l:Layer.values())b.writeInt(config.colors.get(l.key));
-        List<Span> spans=spans(p,s);b.writeInt(spans.size());
-        for(Span t:spans) { b.writeByte(t.layer.ordinal());b.writeDouble(t.x1);b.writeDouble(t.z1);b.writeDouble(t.x2);b.writeDouble(t.z2);b.writeDouble(t.low);b.writeDouble(t.high);b.writeBoolean(t.box); }
+        List<Span> spans=spans(p,s);boolean changed=spans!=s.sentSpans;b.writeInt(changed?spans.size():-1);
+        if(changed)for(Span t:spans) { b.writeByte(t.layer.ordinal());b.writeDouble(t.x1);b.writeDouble(t.z1);b.writeDouble(t.x2);b.writeDouble(t.z2);b.writeDouble(t.low);b.writeDouble(t.high);b.writeBoolean(t.box); }
         ServerPlayNetworking.send(p,SNAPSHOT,b);
+        s.sentSpans=spans;
     }
 }

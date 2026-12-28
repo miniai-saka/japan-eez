@@ -11,7 +11,7 @@ public final class ClientQa implements ClientModInitializer {
     private int ticks;
     private boolean checked;
     private boolean saw192,saw320;
-    @Override public void onInitializeClient(){if(!Boolean.getBoolean("eez.qa"))return;
+    @Override public void onInitializeClient(){if(!Boolean.getBoolean("eez.qa")||"client".equals(System.getProperty("eez.perf")))return;
         ClientTickEvents.END_CLIENT_TICK.register(c->{if(c.player==null||c.world==null)return;ticks++;
             if(BoundaryClient.airTop==192&&!saw192){if(BoundaryClient.extendedShelf)throw new AssertionError("Extended setting did not synchronize");saw192=true;JapanEez.LOG.info("EEZ_QA PASS CLIENT config sync airTop=192 extended=false");}
             if(saw192&&BoundaryClient.airTop==320&&!saw320){if(!BoundaryClient.extendedShelf)throw new AssertionError("Extended restoration did not synchronize");saw320=true;JapanEez.LOG.info("EEZ_QA PASS CLIENT config restore airTop=320 extended=true");}

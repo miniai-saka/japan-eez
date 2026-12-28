@@ -15,5 +15,5 @@ public final class ClientPreferences {
     public ClientPreferences(){for(Layer l:Layer.values())visible.put(l.key,true);}
     public boolean enabled(Layer l){return visible.getOrDefault(l.key,true);}
     public static ClientPreferences load(){try{if(Files.exists(file())){var p=Config.GSON.fromJson(Files.readString(file(),StandardCharsets.UTF_8),ClientPreferences.class);if(p!=null&&p.visible!=null&&p.bottomY>=-2048&&p.topY<=4096&&p.bottomY<p.topY)return p;}}catch(Exception e){JapanEez.LOG.warn("Could not load client display settings",e);}return new ClientPreferences();}
-    public void save(){try{Files.createDirectories(file().getParent());Files.writeString(file(),Config.GSON.toJson(this),StandardCharsets.UTF_8);}catch(Exception e){JapanEez.LOG.warn("Could not save client display settings",e);}}
+    public void save(){try{Files.createDirectories(file().getParent());Files.writeString(file(),Config.GSON.toJson(this),StandardCharsets.UTF_8);}catch(Exception e){JapanEez.LOG.warn("Could not save client display settings",e);}BoundaryClient.preferencesChanged();}
 }

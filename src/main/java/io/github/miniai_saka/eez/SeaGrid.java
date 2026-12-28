@@ -9,6 +9,7 @@ public final class SeaGrid {
     public final float[] distance;
     public final int[] nearest;
     public final boolean[] connectedShelf;
+    public Map<Layer,List<Geometry.Edge>> contours=Map.of();
     public SeaGrid(int n,int step,int x0,int z0,byte[] biome) {
         this.n=n;this.step=step;this.x0=x0;this.z0=z0;this.biome=biome;
         distance=new float[n*n];nearest=new int[n*n];connectedShelf=new boolean[n*n];
@@ -29,10 +30,12 @@ public final class SeaGrid {
     private void transform() {
         double[] rows=new double[n*n], f=new double[n], d=new double[n]; int[] nearX=new int[n*n], l=new int[n];
         for(int z=0;z<n;z++) {
+            if(Thread.currentThread().isInterrupted())throw new java.util.concurrent.CancellationException();
             for(int x=0;x<n;x++) f[x]=biome[z*n+x]==0?0:1e18;
             edt(f,d,l,n); for(int x=0;x<n;x++) { rows[z*n+x]=d[x]; nearX[z*n+x]=l[x]; }
         }
         for(int x=0;x<n;x++) {
+            if(Thread.currentThread().isInterrupted())throw new java.util.concurrent.CancellationException();
             for(int z=0;z<n;z++) f[z]=rows[z*n+x]; edt(f,d,l,n);
             for(int z=0;z<n;z++) {
                 int i=z*n+x, nz=l[z], nx=nz<0?-1:nearX[nz*n+x]; nearest[i]=nx<0?-1:nz*n+nx;
@@ -45,7 +48,7 @@ public final class SeaGrid {
         for(int z=1;z<n-1;z++) for(int x=1;x<n-1;x++) { int i=z*n+x;
             if(biome[i]==1 && (biome[i-1]==0||biome[i+1]==0||biome[i-n]==0||biome[i+n]==0)) { connectedShelf[i]=true;queue[tail++]=i; }
         }
-        while(head<tail) { int i=queue[head++],x=i%n,z=i/n;
+        while(head<tail) { if((head&1023)==0&&Thread.currentThread().isInterrupted())throw new java.util.concurrent.CancellationException();int i=queue[head++],x=i%n,z=i/n;
             if(x>0 && biome[i-1]==1 && !connectedShelf[i-1]) { connectedShelf[i-1]=true;queue[tail++]=i-1; }
             if(x<n-1 && biome[i+1]==1 && !connectedShelf[i+1]) { connectedShelf[i+1]=true;queue[tail++]=i+1; }
             if(z>0 && biome[i-n]==1 && !connectedShelf[i-n]) { connectedShelf[i-n]=true;queue[tail++]=i-n; }
@@ -62,14 +65,33 @@ public final class SeaGrid {
         }return best;
     }
     public boolean extended(int i,int eez,int max) { return biome[i]==1 && connectedShelf[i] && distance[i]>eez && distance[i]<=max; }
+    private boolean inside(Layer layer,int i,int territorial,int eez,int extended,boolean extend) {
+        return switch(layer) {
+            case BASELINE -> biome[i]==0;
+            case TERRITORIAL, AIRSPACE -> biome[i]==0 || distance[i]<=territorial;
+            case EEZ -> biome[i]==0 || distance[i]<=eez;
+            case SHELF -> biome[i]==0 || (biome[i]==1 && connectedShelf[i] && distance[i]<=(extend?extended:eez));
+            default -> false;
+        };
+    }
+    /** Crop before allocating masks. No world or registry access is needed. */
+    public void prepareContours(Config c,int radius) {
+        prepareContours(c.territorialDistance,c.eezDistance,c.extendedDistance,c.extendedShelf,radius);
+    }
+    public void prepareContours(int territorial,int eez,int extended,boolean extend,int radius) {
+        int half=Math.min((n-1)/2-1,(radius+step-1)/step);
+        int start=(n-1)/2-half-1,size=2*half+3;
+        Map<Layer,List<Geometry.Edge>> prepared=new EnumMap<>(Layer.class);
+        for(Layer layer:List.of(Layer.BASELINE,Layer.TERRITORIAL,Layer.EEZ,Layer.SHELF)) {
+            boolean[] mask=new boolean[size*size];
+            for(int z=0;z<size;z++)for(int x=0;x<size;x++)mask[z*size+x]=inside(layer,(start+z)*n+start+x,territorial,eez,extended,extend);
+            prepared.put(layer,List.copyOf(Geometry.outline(mask,size,x0+start*step,z0+start*step,step,1,size-1)));
+        }
+        prepared.put(Layer.AIRSPACE,prepared.get(Layer.TERRITORIAL));contours=Collections.unmodifiableMap(prepared);
+    }
     public boolean[] mask(Layer layer,Config c) {
         boolean[] m=new boolean[n*n];
-        for(int i=0;i<m.length;i++) m[i]=switch(layer) {
-            case BASELINE -> biome[i]==0;
-            case TERRITORIAL, AIRSPACE -> biome[i]==0 || distance[i]<=c.territorialDistance;
-            case EEZ -> biome[i]==0 || distance[i]<=c.eezDistance;
-            case SHELF -> biome[i]==0 || (biome[i]==1 && connectedShelf[i] && distance[i]<=(c.extendedShelf?c.extendedDistance:c.eezDistance));
-            default -> false;
-        }; return m;
+        for(int i=0;i<m.length;i++) m[i]=inside(layer,i,c.territorialDistance,c.eezDistance,c.extendedDistance,c.extendedShelf);
+        return m;
     }
 }

@@ -14,7 +14,17 @@ public final class BoundaryState extends PersistentState {
         public int minY = -64, maxY = 320;
         public final List<BlockPos> vertices = new ArrayList<>();
         public List<Geometry.Point> polygon() { return vertices.stream().map(p -> new Geometry.Point(p.getX()+.5,p.getZ()+.5)).toList(); }
-        public boolean contains(double x, double z) { return closed && Geometry.contains(polygon(),x,z); }
+        public boolean contains(double x, double z) {
+            if(!closed)return false;
+            boolean inside=false;
+            for(int i=0,j=vertices.size()-1;i<vertices.size();j=i++) {
+                BlockPos a=vertices.get(j),b=vertices.get(i);
+                double ax=a.getX()+.5,az=a.getZ()+.5,bx=b.getX()+.5,bz=b.getZ()+.5;
+                if(Geometry.segmentDistance(x,z,ax,az,bx,bz)<1e-7)return true;
+                if((az>z)!=(bz>z)&&x<(bx-ax)*(z-az)/(bz-az)+ax)inside=!inside;
+            }
+            return inside;
+        }
     }
     public final Map<Long, Marker> markers = new LinkedHashMap<>();
     public final Map<String, Region> regions = new LinkedHashMap<>();

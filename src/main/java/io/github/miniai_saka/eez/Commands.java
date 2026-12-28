@@ -28,7 +28,7 @@ public final class Commands {
             .then(literal("refresh").requires(s->s.hasPermissionLevel(2)).executes(c->{JapanEez.invalidate();return ok(c,"海岸線を再調査します。");}))
             .then(literal("config").requires(s->s.hasPermissionLevel(2))
                 .executes(c->ok(c,Config.GSON.toJson(JapanEez.config)))
-                .then(literal("reload").executes(c->{try { Config candidate=Config.load();JapanEez.config=candidate;JapanEez.invalidate();return ok(c,"設定を再読み込みしました。"); }catch(Exception e){throw ERROR.create(e.getMessage());}}))
+                .then(literal("reload").executes(c->{try { Config candidate=Config.load();JapanEez.configure(candidate);return ok(c,"設定を再読み込みしました。"); }catch(Exception e){throw ERROR.create(e.getMessage());}}))
                 .then(literal("set").then(argument("key",StringArgumentType.word()).suggests((c,b)->{for(Field f:Config.class.getFields())if(!Modifier.isStatic(f.getModifiers())&&(f.getType()==int.class||f.getType()==boolean.class||f.getType()==String.class))b.suggest(f.getName());return b.buildFuture();})
                     .then(argument("value",StringArgumentType.greedyString()).executes(Commands::setConfig))))
                 .then(literal("color").then(argument("layer",StringArgumentType.word()).suggests((c,b)->{for(Layer l:Layer.values())b.suggest(l.key);return b.buildFuture();})
@@ -78,6 +78,6 @@ public final class Commands {
         }catch(Exception e){throw ERROR.create("設定エラー: "+e.getMessage());}
     }
     private static int save(CommandContext<ServerCommandSource> c,Config n) throws CommandSyntaxException {
-        try{n.save();JapanEez.config=n;JapanEez.invalidate();return ok(c,"設定を保存しました。");}catch(Exception e){throw ERROR.create(e.getMessage());}
+        try{n.save();JapanEez.configure(n);return ok(c,"設定を保存しました。");}catch(Exception e){throw ERROR.create(e.getMessage());}
     }
 }
